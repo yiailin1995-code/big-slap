@@ -40,7 +40,9 @@ body:not([data-game=free]) #change, body:not([data-game=free]) #heal { display: 
 .aiming #see #far { display: none; } .aiming #see #state { margin: .8rem 0 .7rem; padding: 0; min-height: 1.6em; font-size: 1.1875rem; font-weight: 600; color: var(--yellow); background: none; }
 .aiming #ready { display: flex; align-items: center; justify-content: space-between; gap: .8rem; } #ready p { margin: 0; font-size: .875rem; color: #b9d5d3; } #ready button { flex: none; }
 .playing.aiming :is(#tip, #charge, #talk, #tally, #last, #foe) { opacity: 0; visibility: hidden; }
-#preview { display: block; width: 100%; border-radius: 10px; background: #06262b; }
+#mirror { position: relative; overflow: hidden; border-radius: 10px; background: #06262b; }
+#video { display: block; width: 100%; transform: scaleX(-1); }
+#preview { position: absolute; inset: 0; width: 100%; height: 100%; }
 #far { margin: .4rem 0 0; font-size: .875rem; font-variant-numeric: tabular-nums; }
 #state { margin: 0; font-size: .875rem; color: #b9d5d3; }
 #state.warn { color: var(--ink); background: var(--yellow); border-radius: 6px; padding: .1rem .5rem; margin-top: .2rem; }

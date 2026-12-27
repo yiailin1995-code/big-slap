@@ -9,6 +9,8 @@ const LEAST = 0.3; // and at least this much of the picture's height
 const WHOLE = 8;  // of so many looks at a hand that only the square finds, one is at the whole picture: once it is found there, it can be followed better and faster
 const FRESH = 160; // a hand found this short a time ago and missing now is worth a second look at the same picture
 const KEEP = 1500; // for so long another hand is not taken for the one that was lost
+const ABSENT = 500; // ms: beyond the swing's 450 ms trail. Reappearing elsewhere cannot by itself be a slap.
+const VERIFY = 180; // ms allowed for the next frame to confirm a return without motion evidence
 const JUMP = 1.3; // hands: one further away than this has either moved, and then something was seen to move there, or it is another one
 const BY = 0.9;   // hands: near enough to what moved
 const QUICK = 0.014; // hands a ms, 2.5 m/s: one this fast is a smear, and looking again only makes everything late
@@ -21,12 +23,23 @@ export function createLook() {
   let lock = 0, met = -1e9; // the kind of hand that plays, 1 right, -1 left, 0 not known yet; when it was last found
   let last = null, streak = 0, turn = 0, side = 0, tried = false, aiming = false, film = [], w = 1, h = 1; // the hand last found; looks in a row at which only the square found it; what moved lately
   let kind = 0, home = null, astray = 0, was = null, n = 0, rival = null; // above 0 a right hand, below a left one; where it was last seen on its own side of the picture; looks in a row that only found the other hand; the one that played before; where the other hand is
+  let placed = null, candidate = null, landing = null; // calibration, a possible return and the far side of a confirmed swing
   const within = (v, most) => Math.min(Math.max(0, most), Math.max(0, v)), apart = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
   const box = l => { const x = l.map(p => p.x * w), y = l.map(p => p.y * h), a = Math.min(...x), b = Math.max(...x), c = Math.min(...y), d = Math.max(...y); return { x: (a + b) / 2, y: (c + d) / 2, size: Math.max(b - a, d - c) }; };
   const around = (q, s) => ({ x: within(q.x - s / 2, w - s), y: within(q.y - s / 2, h - s), s }), wide = (q, hands) => Math.min(w, h, Math.max(LEAST * h, q.size * hands));
   /** The square to look at. */
   function square(t) {
     const short = Math.min(w, h), long = Math.max(w, h);
+    // Once the old track is stale, aim the next crop at fresh movement near
+    // an edge. This is only a search hint. The hand still has to pass saw().
+    if (!aiming && last && t - last.t > FRESH && (!rival || t - rival.t > KEEP)) {
+      const latest = film.at(-1)?.t;
+      // A diagonal follow-through often leaves just the fingertips at the
+      // bottom. Include corners and vertical returns in the normal crop turn.
+      const edge = latest <= t && t - latest < 100 && film.find(m => m.t === latest
+        && (Math.abs(m.x / w - 0.5) > 0.25 || Math.abs(m.y / h - 0.5) > 0.28));
+      if (edge) return around(edge, wide(last, ROOM));
+    }
     if (last && t - last.t < HOLD) { const d = t - last.t, dx = last.vx * d / 2, dy = last.vy * d / 2; return around({ x: last.x + dx, y: last.y + dy }, Math.min(short, Math.max(LEAST * h, last.size * ROOM + Math.hypot(dx, dy)))); } // half-way to where it would be by now: it may have stopped
     if (aiming) return around({ x: (0.5 + (side++ % 2 ? 1 : -1) * SPOT.x) * w, y: SPOT.y * h }, short * 0.9); // only where the hand should be: one resting somewhere else is not the one
     const n = Math.max(1, Math.ceil(long / short - 0.1)), at = n > 1 ? (long - short) * (side++ % n) / (n - 1) : 0; return w > h ? { x: at, y: 0, s: short } : { x: 0, y: at, s: short };
@@ -40,21 +53,72 @@ export function createLook() {
   const barred = (t, q) => lock && t - met < CHANGE && (q.side === 'Right') !== lock > 0 && !(known(t) && !far(q) && !(rival && t - rival.t < CHANGE));
   /** The kind is right, but it is where the other hand was a moment ago: once may be a slip, twice is not. */
   function doubtful(t, q) { if (!rival || t - rival.t > KEEP || odd(q) || apart(q, rival) > JUMP * q.size / 2 || !far(q)) return false; return rival.met++ < 1; }
+  /** How many consecutive sightings can replace missing motion evidence.
+      A single clipped frame during a slap is a poor size reference. */
+  function confirmations(t, q) {
+    if ((q.side === 'Right') !== (lock > 0) || came(q)) return 0;
+    // After a scored crossing the motion itself establishes continuity.
+    // Two matching views on the landing side can restore the glove early.
+    if (landing && landing.side * (q.x / w - 0.5) > 0.12 && q.size >= h * 0.18
+      && !(rival && t - rival.t <= KEEP && apart(q, rival) < JUMP * q.size)) return 2;
+    if (t - last.t < ABSENT) return 0;
+    const start = placed ?? home;
+    const back = start && (q.x - w / 2) * (start.x - w / 2) > 0 && apart(q, start) < JUMP * start.size;
+    const other = rival && t - rival.t <= KEEP;
+    // A persistent second hand owns its location. A few wrong labels during
+    // the same blurred pass are weaker evidence than a steady open hand.
+    if (other && apart(q, rival) < JUMP * q.size && rival.t - rival.since >= SLIP) return 0;
+    const size = back ? start.size : last.size;
+    if ((back || !other) && q.size > 0.6 * size && q.size < 1.7 * size && (!start || q.size > 0.5 * start.size)) return 2;
+    // A palm held near either edge after the swing can be larger than at
+    // calibration. Do not apply this exception to a face in the middle.
+    if (!start || Math.abs(q.x / w - 0.5) < 0.15) return 0;
+    return q.size > 0.5 * start.size && q.size < 2.25 * start.size ? 3 : 0;
+  }
   /** Is it flying, going by its last two readings or by what has moved since? */
   function quick() {
     const now = film.at(-1)?.t; let v = Math.hypot(last.vx, last.vy); if (now > last.t + 5) v = Math.max(v, Math.min(...film.filter(m => m.t === now).map(m => apart(m, last))) / (now - last.t)); return v > QUICK * last.size;
   }
   const me = {
-    clear() { lock = 0; met = -1e9; last = home = was = rival = null; streak = turn = kind = astray = 0; tried = aiming = false; film = []; },
+    clear() { lock = 0; met = -1e9; last = home = was = rival = placed = candidate = landing = null; streak = turn = kind = astray = side = n = 0; tried = aiming = false; film = []; },
     /** While the player is shown where to hold the hand, only those two places are looked at. Whichever hand is found there is the one. */
-    aim(on) { if (on && !aiming) { lock = 0; last = home = was = rival = null; kind = astray = streak = turn = 0; } aiming = on; if (!on) { streak = last ? WHOLE : 0; if (Math.abs(kind) >= SURE) lock = Math.sign(kind); } },
+    aim(on) {
+      if (on && !aiming) me.clear();
+      aiming = on;
+      if (!on) {
+        streak = last ? WHOLE : 0;
+        if (Math.abs(kind) >= SURE) { lock = Math.sign(kind); placed = last; }
+      }
+    },
     /** A slap came from a hand that was not being read, and it is at (x, y) now, 0…1: that is the one, then. */
-    follow(t, x, y) { if (last && t - last.t < 200) return; last = { x: x * w, y: y * h, vx: 0, vy: 0, t, size: last?.size ?? SPOT.tall * Math.min(w, h) }; streak = 1; tried = false; },
+    follow(t, x, y) {
+      if (last && t - last.t < 200) {
+        const side = Math.sign(0.5 - last.x / w);
+        if (lock && !aiming && t >= last.t && side * (x - last.x / w) > 0.16) landing = { t, side };
+        return;
+      }
+      candidate = landing = null;
+      last = { x: x * w, y: y * h, vx: 0, vy: 0, t, size: last?.size ?? SPOT.tall * Math.min(w, h) };
+      streak = 1; tried = false;
+    },
     /** The next look at a picture of W by H: null for the whole picture, or a square { x, y, s } in dots. moved: what moved since the last time, [{ t, x, y }], 0…1. */
     next(t, W, H, moved = []) {
       w = W; h = H; n++; for (const m of moved) film.push({ t: m.t, x: m.x * w, y: m.y * h }); film = film.filter(m => t - m.t < KEEP + 200); if (was && t - was.t > BACK) was = null;
-      if (astray % 3 && home) return around(home, wide(home, ROOM));
-      if (!aiming && !streak && turn % 2 === 1 && known(t) && last.whole && left() && quick()) return null; // it was easy to find, and has flown off: no use looking where it was
+      if (landing && t - landing.t >= ABSENT) landing = null;
+      // For a clipped landing, switching from full frame to crop can change
+      // the apparent hand size enough to fail its own confirmation.
+      if (candidate && t - candidate.t < VERIFY) return candidate.whole ? null : around(candidate, wide(candidate, ROOM));
+      if (landing && t - landing.t > FRESH && n % 3 === 0) return around({ x: w * (0.5 + 0.32 * landing.side), y: h / 2 }, Math.min(w, h));
+      if (astray % 3 && home) {
+        // Keep a search on the landing side too. Once a wrong label was
+        // seen, both crops used to stay at home even after the hand left.
+        if (!aiming && astray % 3 === 2 && t - last.t > FRESH && (!rival || t - rival.t >= VERIFY)) {
+          return around({ x: w - (placed ?? home).x, y: h / 2 }, Math.min(w, h));
+        }
+        const where = placed && astray % 3 === 1 && t - last.t > FRESH ? placed : home;
+        return around(where, wide(where, ROOM));
+      }
+      if (!aiming && !streak && turn % 2 === 1 && last?.whole && t - last.t < FRESH && left() && quick()) return null; // it was easy to find, and has flown off: no use looking where it was
       return aiming || (streak > 0 ? streak % WHOLE !== 0 : turn % 2 === 1) ? square(t) : null;
     },
     /** What it found: hands as { image: points 0…1 across the whole picture, side }. Tells which of them is the one (or -1), a square if the same picture deserves a
@@ -62,15 +126,45 @@ export function createLook() {
         a square around that place, to see whether it is still there. If not, say so with `sure`. */
     saw(t, hands, square1, sure = false) {
       const all = hands.map((a, i) => ({ i, side: a.side, ...box(a.image) })), before = was && all.find(q => (q.side === 'Right') === was.kind > 0 && apart(q, was.home) < JUMP * q.size && !(known(t) && !odd(q)));
-      if (before) { kind = was.kind; last = null; was = null; } // the first one is back
-      if (known(t)) for (const q of all) if (wrong(t, q)) rival = { x: q.x, y: q.y, t, met: 0, n: rival && t - rival.t < 1000 && apart(q, rival) < q.size ? rival.n + 1 : 1 };
-      const able = (known(t) ? all.filter(q => !wrong(t, q) && !doubtful(t, q)) : all).filter(q => !barred(t, q)), mine = before || able.filter(q => !known(t) || !far(q) || (came(q) && (sure || left()))).sort((p, q) => last ? odd(p) - odd(q) || apart(p, last) - apart(q, last) : 0)[0];
+      if (before) { kind = was.kind; lock = Math.sign(kind); last = null; was = null; } // the first one is back
+      if (known(t)) for (const q of all) if (wrong(t, q)) {
+        const same = rival && t - rival.t < 1000 && apart(q, rival) < q.size;
+        rival = { x: q.x, y: q.y, t, met: 0, since: same ? rival.since : t, n: same ? rival.n + Number(t > rival.t) : 1 };
+      }
+      const able = (known(t) ? all.filter(q => !wrong(t, q) && !doubtful(t, q)) : all).filter(q => !barred(t, q));
+      let mine = before || able.filter(q => !known(t) || !far(q) || (came(q) && (sure || left()))).sort((p, q) => last ? odd(p) - odd(q) || apart(p, last) - apart(q, last) : 0)[0];
+      // A low-contrast return may show no movement at all. Ask for the same
+      // hand again in the next picture instead of rejecting it until KEEP.
+      if (!mine && lock && known(t) && (landing || t - last.t >= ABSENT)) {
+        for (const q of able) {
+          const required = confirmations(t, q);
+          if (!required) continue;
+          const need = Math.max(required, candidate?.need ?? 0);
+          const same = candidate && t > candidate.t && t - candidate.t < VERIFY
+            && apart(candidate, q) < (need === 3 ? 0.4 : BY) * Math.min(candidate.size, q.size)
+            && Math.max(candidate.size, q.size) < 1.35 * Math.min(candidate.size, q.size);
+          const count = same ? candidate.count + 1 : 1;
+          if (count >= need) { mine = q; break; }
+          candidate = { ...q, t, count, need: same ? need : required, whole: !!landing && !square1 };
+          return { hand: -1, again: null, drop: false, doubt: null };
+        }
+      }
+      candidate = null;
       if (mine) {
-        if (lock && t - met >= CHANGE && (mine.side === 'Right') !== lock > 0) lock = 0; met = t;
+        if (landing && landing.side * (mine.x / w - 0.5) > 0.12) landing = null;
+        if (lock && t - met >= CHANGE && (mine.side === 'Right') !== lock > 0) { lock = 0; placed = null; }
+        met = t;
         if (!known(t) && !before) { if (Math.abs(kind) >= SURE && home && odd(mine)) was = { kind, home, t }; if (!last || odd(mine)) { kind = 0; home = null; } }
         const slip = odd(mine) && left(); streak = square1 ? streak + 1 : 0; turn = 0; tried = false; if (slip) return { hand: mine.i, again: null, drop: false, doubt: null }; // for now
         const d = last ? t - last.t : 1e9, v = d < 200 && d > 5; last = { x: mine.x, y: mine.y, size: mine.size, t, whole: !square1, vx: v ? (mine.x - last.x) / d : 0, vy: v ? (mine.y - last.y) / d : 0 };
-        kind = Math.max(-6, Math.min(6, kind + (mine.side === 'Right' ? 1 : -1))); if (!lock && !aiming && Math.abs(kind) === 6) lock = Math.sign(kind); astray = 0; if (!home || (mine.x - w / 2) * (home.x - w / 2) > 0) home = mine; return { hand: mine.i, again: null, drop: false, doubt: null };
+        // A stationary edge-on hand may be labelled backwards many times.
+        // While locked, its local label must not outvote the calibrated hand:
+        // wrong() would then reject the real hand while barred() rejects the other.
+        kind = lock ? lock * 6 : Math.max(-6, Math.min(6, kind + (mine.side === 'Right' ? 1 : -1)));
+        if (!lock && !aiming && Math.abs(kind) === 6) lock = Math.sign(kind);
+        astray = 0;
+        if (!home || (mine.x - w / 2) * (home.x - w / 2) > 0) home = mine;
+        return { hand: mine.i, again: null, drop: false, doubt: null };
       }
       if (!sure && able.some(came)) return { hand: -1, again: null, drop: false, doubt: around(last, wide(last, 2)) };
       if (all.length || astray) astray++;
@@ -88,7 +182,11 @@ export function createLook() {
         if (there.length) { if (!q) eyes.forget(); q = r.doubt; r = me.saw(t, found = there, q); } else r = me.saw(t, found, q, true);
       }
       if (r.drop) eyes.forget(); if (r.again) { q = r.again; r = me.saw(t, found = eyes.near(q), q, true); }
-      return { hand: found[r.hand] ?? null, near: !!q, other: rival?.t === t && rival.n > 1 }; // seen once may be a slip
+      let hand = found[r.hand] ?? null;
+      if (hand && lock && (hand.side === 'Right') !== (lock > 0)) {
+        hand = { ...hand, side: lock > 0 ? 'Right' : 'Left' };
+      }
+      return { hand, near: !!q, other: rival?.t === t && rival.n > 1 }; // seen once may be a slip
     },
   };
   return me;

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import './slap.css';
 import { loadHand } from './hand.js';
+import { createGlove } from './glove.js';
 import { createPace } from './pace.js';
 import { createFace, clay } from './face.js';
 import { createSound } from './sound.js';
@@ -37,7 +38,10 @@ const gl = renderer.getContext(); let fence = null, asked = 0;
 function idle() { if (fence && gl.clientWaitSync(fence, 0, 0) === gl.TIMEOUT_EXPIRED && performance.now() - asked < 300) return false; if (fence) gl.deleteSync(fence); fence = null; return true; }
 
 // ---------- hands: white clay gloves ----------
-const glove = clay(0xf3ece0, { rough: 0.7 }), cuff = clay(0xc8402b, { side: THREE.DoubleSide }), none = new THREE.MeshBasicMaterial({ visible: false });
+// Keep the same shader when an absent hand fades. Materials are shared by the
+// two models, but only one glove is drawn at a time.
+const glove = clay(0xf3ece0, { rough: 0.7, transparent: true }), cuff = clay(0xc8402b, { side: THREE.DoubleSide, transparent: true, forceSinglePass: true }), none = new THREE.MeshBasicMaterial({ visible: false });
+const tracking = createGlove();
 const gloves = Object.fromEntries(await Promise.all(['right', 'left'].map(async s => { const h = await loadHand(s, glove, none, cuff); h.group.visible = false; scene.add(h.group); return [s, h]; })));
 /** An open hand, fingers along f, palm facing p. The hand model only takes directions from this. */
 function openHand(f, p, right = true) {
@@ -48,7 +52,26 @@ function openHand(f, p, right = true) {
 const DIM = 40, GRAINY = 9.5; // a picture darker than this, 0…255, or noisier, is hard to read hands from
 const SCALE = 0.62; // the camera sees more room than the scene shows
 /** Where a hand at p (cm in front of the camera) belongs in the scene. Passing the face, it swings round the front of it. */
-function place(p, out) { const x = p.x * SCALE, over = 1 - THREE.MathUtils.smoothstep(Math.abs(x), 6.5, 13); return out.set(x, clamp(p.y * 0.5 - 1.5, -13, 11), Math.max(5.5 + over * 9, mode === 'camera' ? Math.min(20, 6 + (p.z - 45) * 0.3) : 5.5)); }
+function place(p, out) {
+  let x = p.x * SCALE;
+  const over = 1 - THREE.MathUtils.smoothstep(Math.abs(x), 6.5, 13);
+  const z = Math.max(5.5 + over * 9, mode === 'camera' ? Math.min(20, 6 + (p.z - 45) * 0.3) : 5.5);
+  if (mode === 'camera' && Math.abs(x) > 8) {
+    // The camera preview can be much wider than the game. Keep the palm in
+    // view during the wind-up without moving the contact point on the cheek.
+    const edge = (eye.z - z) * Math.tan(camera.fov * Math.PI / 360) * camera.aspect;
+    const room = Math.max(1, edge - 8 - 3.5);
+    x = Math.sign(x) * (8 + room * Math.tanh((Math.abs(x) - 8) / room));
+  }
+  let y = clamp(p.y * 0.5 - 1.5, -13, 11);
+  if (p.dip) y += (-17 - y) * p.dip;
+  if (p.tuckX || p.tuckY) {
+    const half = (eye.z - z) * Math.tan(camera.fov * Math.PI / 360);
+    x += p.tuckX * Math.max(0, half * camera.aspect - Math.abs(x) - 1);
+    y += p.tuckY * Math.max(0, half - Math.abs(y) - 2);
+  }
+  return out.set(x, y, z);
+}
 
 // ---------- the two ways to slap ----------
 const hands = createHands({ one: true }), mouse = { swing: createSwing(POINTER), pts: null, right: 1, seen: -1e9 }, views = new Map();
@@ -60,7 +83,10 @@ canvas.addEventListener('pointerenter', () => mouse.swing.clear());
 canvas.addEventListener('pointerup', () => sound.start()); // phones only let sound begin when a finger lifts
 const cam = createCamera($('video'), {
   onHands(d, now) { for (const h of hands.feed(d)) land(h, h.slot); almost(hands.missed(), now); if (aim) { goal = aim.feed(now, d.image[0], d.w, d.h); if (goal.k >= 1) ready(true); } preview(d); stats.ms += (d.ms - stats.ms) * 0.1; stats.late += (now - d.time - stats.late) * 0.1; stats.light = d.light; stats.noise = d.noise; if (!dim()) lit = now; if (document.visibilityState === 'visible' && pace.reading(d.ms, now)) { budget = pace.px; resize(); } },
-  onMotion(t, m, w, h) { for (const hit of hands.feedBlur(t, m, w, h)) { if (hit.dot) cam.follow(t, hit.dot.x, hit.dot.y); land(hit, hit.slot); } },
+  onMotion(t, m, w, h) {
+    tracking.motion(t, m, w, h);
+    for (const hit of hands.feedBlur(t, m, w, h)) { if (hit.dot) cam.follow(t, hit.dot.x, hit.dot.y); land(hit, hit.slot); }
+  },
 });
 const stats = { ms: 0, late: 0, light: 128, noise: 0 }, pace = createPace(), sound = createSound();
 
@@ -73,8 +99,16 @@ function land(hit, from) {
   const p = (hit.power / 100) ** 0.75, big = hit.power >= 70, cut = chat.on, away = face.away, r = away ? game.chase(hit.power, hit.side, now) : game.hit(hit.power, hit.side, now, cut); // high marks are rare, but a fair slap should still look like one
   if (r?.fresh) begin(game.kind, false);
   const at = face.hit(hit.side, p, hit.push), view = views.get(from); if (away) { face.juggle(hit.side, p); at.set(clamp(at.x, -24, 24), clamp(at.y, -14, 20), at.z); } face.update(0.03, gaze, 0); // already bent out of shape when the picture freezes
-  if (view) { view.stuck = V(at.x + hit.side * 1.2, at.y - 3, at.z + 1.5); }
-  if (!away) hush(true); sound.slap(p, hit.side); sound.cry(p, foe.voice); stop = 0.03 + 0.09 * p; slow = big ? 0.28 : 0; if (!STILL.matches) { shake = p * p; punch = p; lean = hit.side * p; }
+  if (view) {
+    // Late confirmation must not pull a glove that has already crossed the face back to the impact point.
+    const passed = mode === 'camera' && !hit.push && view.on && hit.side * view.at.x < CHEEK * SCALE * 0.5;
+    view.stuck = passed ? null : V(at.x + hit.side * 1.2, at.y - 3, at.z + 1.5);
+  }
+  if (!away) hush(true); sound.slap(p, hit.side); sound.cry(p, foe.voice);
+  // Show contact for one or two camera frames, then let the glove follow the real hand back.
+  stop = mode === 'camera' ? 0.025 + 0.035 * p : 0.03 + 0.09 * p;
+  slow = big ? (mode === 'camera' ? 0.14 : 0.28) : 0;
+  if (!STILL.matches) { shake = p * p; punch = p; lean = hit.side * p; }
   bits.burst(at, hit.side, Math.round(4 + 34 * p * p), foe.look.skin); if (hit.power >= 45) bits.burst(face.mouth(), hit.side, Math.round(16 * p), 0xd8f1f5, 0.5); if (hit.power >= 78) { const t = face.loseTooth(); if (t) { bits.tooth(t, hit.side); sound.tooth(); } } pow.show(at, p);
   if (TOUCH && !muted && navigator.vibrate) navigator.vibrate(Math.round(8 + 40 * p));
   $('tip').classList.add('gone'); if (!away) answer(hit.power); if (!r) { shout(gradeOf(hit.power), '', p, hit.side, big); return; } // the game is over: this one is just for fun
@@ -168,11 +202,18 @@ function finish() {
 // ---------- frame ----------
 let prev = performance.now(), manual = false, clock = 0; const gaze = V(0, 0, 40), REST = V(4, 3, 40);
 function show(from, model, now, dt) {
-  const view = views.get(from) || views.set(from, { at: V(30, 0, 8), on: false, stuck: null, pts: null, model }).get(from), s = mode === 'camera' ? hands.shown(from, now) : from.swing.state(now);
-  if (!s || !playing) { view.on = false; if (view.model) view.model.group.visible = false; return null; }
+  const view = views.get(from) || views.set(from, { at: V(30, 0, 8), on: false, stuck: null, pts: null, model }).get(from);
+  const s = mode === 'camera' ? hands.shown(from, now) : from.swing.state(now);
+  const pose = mode === 'camera' ? tracking.sample(from, s, now, hands.hasOther(now)) : s;
+  if (!pose || !playing) { view.on = false; view.stuck = null; return null; }
   if (view.model !== model) { if (view.model) view.model.group.visible = false; view.model = model; }
-  const to = place(s, V()); if (view.stuck) { if (stop > 0) to.copy(view.stuck); else view.stuck = null; }
-  view.at.lerp(to, view.on ? 1 - Math.exp(-dt * (view.stuck ? 90 : 38)) : 1);
+  const to = place(pose, V()); if (view.stuck) { if (stop > 0) to.copy(view.stuck); else view.stuck = null; }
+  if (pose.reset) view.on = false;
+  const fast = mode === 'camera' ? clamp((s?.speed ?? 0) / 450, 0, 1) : 0;
+  const response = pose.returning ? 23 + 48 * fast : 38 + 47 * fast;
+  view.at.lerp(to, view.on ? 1 - Math.exp(-dt * (view.stuck ? 90 : response)) : 1);
+  glove.opacity = cuff.opacity = pose.opacity ?? 1;
+  model.shadow(glove.opacity > 0.5);
   let L; if (from.pts) { const k = view.on && view.pts ? 1 - Math.exp(-dt * 26) : 1; view.pts ||= from.pts.map(() => V()); view.pts.forEach((q, i) => q.lerp(tmp.fromArray(from.pts[i]), k)); L = view.pts; } else { const lean = clamp(s.x / 26, -1, 1); L = openHand(V(-0.16 - 0.24 * lean, 0.86, -0.46).normalize(), V(-0.86, -0.02, -0.5 - 0.1 * lean).normalize()); }
   view.on = true; model.pose(L); const palm = tmp.set(0, 0, 0); for (const i of [0, 5, 9, 13, 17]) palm.addScaledVector(model.J[i], 0.2); model.shift(palm.negate().add(view.at)); model.commit(); model.group.visible = true; return s;
 }
@@ -204,10 +245,16 @@ function loop(now) { requestAnimationFrame(loop); if (manual || (mode === 'camer
 let lit = 0; const dim = () => stats.light < DIM || stats.noise > GRAINY; // when there was last enough light to see a hand by
 function tell(q) {
   if (!playing) return; const k = q ? q.charge : 0; $('charge-bar').style.transform = `scaleX(${k.toFixed(3)})`; $('charge').classList.toggle('full', k > 0.85);
+  const now = performance.now(), out = !q && mode === 'camera' && hands.outside(now);
+  let label = '蓄力';
+  if (mode === 'camera') {
+    if (q?.back || out === 'back') label = '收手';
+    else if (!aim && q?.z >= 32 && q.z <= 130 && hands.hand?.swing.ready(now)) label = '可以出掌';
+  }
+  if ($('charge-label').textContent !== label) $('charge-label').textContent = label;
   if (mode !== 'camera') return; const cm = q ? Math.round(q.z / 5) * 5 : 0;
-  const now = performance.now(), dark = now - lit > 1500; if (q) had = now; lost = !q && now - had > 1200 && !hands.outside(now);
+  const dark = now - lit > 1500; if (q) had = now; lost = !q && now - had > 1200 && !out;
   if (aim) { const text = dark && !goal.k ? '開燈，或讓光照到手' : goal.say || '還沒看到手'; if ($('state').textContent !== text) $('state').textContent = text; return; }
-  const out = q ? null : hands.outside(now); // drawn back out of the picture is fine
   const text = !q ? out === 'back' ? '把手收回來，才能打下一下' : dark ? '開燈，或讓光照到手，會準很多' : out ? '手在畫面外，可以直接揮進來' : '把手舉到上面的手形裡' : q.z < 32 ? '太近了，往後退一點，小心打到螢幕' : q.back ? '把手收回來，才能打下一下' : q.z > 130 ? '靠近一點會更準' : k < 0.3 && Math.abs(q.x) < CHEEK + 4 ? '把手往旁邊拉開' : k > 0.85 ? '揮過去' : '再拉開一點會更大力'; if ($('state').textContent !== text) $('state').textContent = text; $('state').classList.toggle('warn', !!q && q.z < 32);
   const far = (q ? `手離鏡頭約 ${cm} 公分` : out && !dark ? '手在畫面外' : '沒看到手') + (dark ? '，光線太暗' : ''); if ($('far').textContent !== far) $('far').textContent = far;
 }
@@ -224,15 +271,20 @@ function outline(w, h) {
 }
 const pc = $('preview').getContext('2d');
 function preview(d) {
-  const w = pc.canvas.width, h = Math.round(w * d.h / d.w) || pc.canvas.height; if (h !== pc.canvas.height) pc.canvas.height = h; pc.setTransform(-1, 0, 0, 1, w, 0); pc.drawImage($('video'), 0, 0, w, h);
+  // The live video underneath this transparent overlay runs at the camera's own rate.
+  const w = pc.canvas.width, h = Math.round(w * d.h / d.w) || pc.canvas.height;
+  if (h !== pc.canvas.height) pc.canvas.height = h;
+  pc.setTransform(-1, 0, 0, 1, w, 0);
+  pc.clearRect(0, 0, w, h);
   if (aim || lost) { pc.setTransform(1, 0, 0, 1, 0, 0); if (!aim) goal.side = goal.k = 0; outline(w, h); pc.setTransform(-1, 0, 0, 1, w, 0); }
+  if (performance.now() - d.time > 150 || d.time < hands.hand?.seen) return; // stale dots would trail behind the real palm
   pc.fillStyle = '#ffd34d';
   for (const l of d.image) for (const p of l) { pc.beginPath(); pc.arc(p.x * w, p.y * h, w / 115, 0, 7); pc.fill(); }
 }
 function say(text) { const n = $('note'); n.textContent = text; n.hidden = false; clearTimeout(say.t); say.t = setTimeout(() => { n.hidden = true; }, 7000); }
 function tip(text) { $('tip').textContent = text; $('tip').classList.remove('gone'); }
 function enter() { playing = true; document.body.classList.add('playing'); $('note').hidden = true; tip(mode === 'camera' ? '把手拉開，快速揮過去，收回來再打下一下' : TOUCH ? '手指快速劃過他的臉' : '滑鼠快速甩過他的臉，越快越大力'); begin(game.kind); if (mode === 'camera') guide(); }
-function setMode(m) { ready(); mode = m; document.body.dataset.mode = m; hands.clear(); mouse.swing.clear(); if (m === 'camera') { pace.reset(); budget = pace.px; lit = performance.now(); } else { cam.stop(); budget = SHARP; } resize(); showBest(); }
+function setMode(m) { ready(); mode = m; document.body.dataset.mode = m; hands.clear(); tracking.clear(); mouse.swing.clear(); views.clear(); lost = false; if (m === 'camera') { pace.reset(); budget = pace.px; lit = performance.now(); } else { cam.stop(); budget = SHARP; } resize(); showBest(); }
 async function useCamera() {
   const b = [$('camera'), $('switch')]; b.forEach(x => { x.disabled = true; }); $('camera').textContent = '正在準備鏡頭…'; if (playing) say('正在準備鏡頭…');
   try { await cam.start(t => { $('camera').textContent = t; if (playing) say(t); }); setMode('camera'); enter(); } catch (e) { setMode('pointer'); say(e.message); }

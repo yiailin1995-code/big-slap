@@ -87,6 +87,7 @@ export async function loadHand(side, material, nailMaterial, sleeveMaterial) {
   const palmQ = new THREE.Quaternion();
   return {
     group, J, rest: P, restPalm,
+    shadow(on) { skin.castShadow = arm.castShadow = on; },
     /** lm: 21 Vector3 in cm. Only directions and the wrist position are used. */
     pose(lm) {
       palmQ.copy(palmQuat(lm[0], lm[5], lm[9], lm[13], lm[17])).multiply(restPalm);

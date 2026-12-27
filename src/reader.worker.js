@@ -20,8 +20,8 @@ function prepare(f) {
   const x = page.size(W, H); x.drawImage(f, 0, 0, W, H); if (!bad && count++ % CHECK) return page.c;
   const d = x.getImageData(0, 0, W, H), m = measure(d.data, W, H, dots), k = dots ? 0.2 : 1; dots = m.dots; m.noise *= WIDE / W; // a smaller picture has less noise, or it would be taken for a good one as soon as it is made smaller
   seen = bad ? { light: seen.light + (m.light - seen.light) * k, noise: seen.noise + (m.noise - seen.noise) * k, gain: seen.gain + (m.gain - seen.gain) * k } : m; // slowly, or the brightness flickers
-  if (noisy(seen)) calm.run(d.data, W, H, seen.gain); else { calm.clear(); if (seen.gain > DARK) for (let i = 0; i < d.data.length; i++) if ((i & 3) !== 3) d.data[i] *= seen.gain; else return page.c; }
-  x.putImageData(d, 0, 0); return page.c;
+  if (calm.apply(d.data, W, H, seen)) x.putImageData(d, 0, 0);
+  return page.c;
 }
 /** Look at a square of the picture only. */
 function near(src, q, w, h) {
