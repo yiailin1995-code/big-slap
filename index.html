@@ -17,17 +17,16 @@
   <div class="row"><button id="camera" class="main">開啟鏡頭</button><button id="mouse">用滑鼠玩</button></div>
   <small>離螢幕一個手臂遠，揮手前先看看旁邊。鏡頭畫面只在你的裝置上辨識，不會上傳。</small>
 </section>
-<div id="see"><h2>把手舉到手形裡</h2><canvas id="preview" width="400" height="225"></canvas><p id="far"></p><p id="state" role="status"></p><div id="ready"><p>舉哪隻手，就只認哪隻手。另一隻放下。</p><button id="skip">直接開始</button></div></div>
+<div id="see"><h2>把手舉到手形裡</h2><div id="mirror"><video id="video" playsinline muted></video><canvas id="preview" width="400" height="225"></canvas></div><p id="far"></p><p id="state" role="status"></p><div id="ready"><p>舉哪隻手，就只認哪隻手。另一隻放下。</p><button id="skip">直接開始</button></div></div>
 <div id="bar"><div class="games" role="group" aria-label="玩法"></div><div class="row"><button id="change">換人</button><button id="heal">消腫</button><button id="switch"></button><button id="sound">靜音</button></div></div>
 <div id="foe"><b id="name"></b><span id="left"></span><div id="hp"><div id="hp-late"></div><div id="hp-now"></div></div></div>
 <p id="talk" aria-hidden="true" hidden></p>
 <div id="words" aria-live="polite"></div>
 <div id="last" hidden><span id="power"></span><span id="speed"></span></div>
-<div id="charge">蓄力<div id="charge-track"><div id="charge-bar"></div></div></div>
+<div id="charge"><span id="charge-label">蓄力</span><div id="charge-track"><div id="charge-bar"></div></div></div>
 <dl id="tally"><dt>打了</dt><dd id="count">0</dd><dt id="mark-name"></dt><dd id="mark"></dd><dt>最大力</dt><dd id="best">–</dd></dl>
 <section id="result" hidden><h2 id="title"></h2><p id="facts"></p><p id="record"></p><button id="again" class="main">再來一次</button><small id="how"></small></section>
 <p id="tip"></p><p id="note" role="alert" hidden></p>
-<video id="video" playsinline muted hidden></video>
 <script type="module" src="/src/main.js"></script>
 </body>
 </html>
